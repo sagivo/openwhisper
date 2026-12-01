@@ -149,6 +149,43 @@ impl LlmEngine {
     }
 
     pub fn refine(&self, system_prompt: &str, raw: &str) -> Result<String> {
+        self.refine_with_context(system_prompt, raw, None)
+    }
+
+    /// Like [`refine`], but also shows the model the text around the caret so
+    /// it can fix mishearings (names, jargon) and match casing/continuation.
+    /// The context is reference only and must not appear in the output.
+    pub fn refine_with_context(
+        &self,
+        system_prompt: &str,
+        raw: &str,
+        context: Option<(&str, &str)>,
+    ) -> Result<String> {
+        let (system, user_content) = build_refine_input(system_prompt, raw, context);
+        self.complete(&system, &user_content)
+    }
+
+    /// TextSnap-style rewrite: `template` already contains the instruction and
+    /// a `{text}` placeholder where the selection goes. The expanded template
+    /// becomes the user message verbatim (no extra transcription wrapper).
+    pub fn polish(&self, system_prompt: &str, template: &str, text: &str) -> Result<String> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            bail!("no text selected");
+        }
+        let user_content = if template.contains("{text}") {
+            template.replace("{text}", trimmed)
+        } else {
+            format!("{template}\n\n{trimmed}")
+        };
+        let out = self.complete(system_prompt, &user_content)?;
+        if out.trim().is_empty() {
+            bail!("model returned empty text");
+        }
+        Ok(out)
+    }
+
+    pub fn complete(&self, system_prompt: &str, user_content: &str) -> Result<String> {
         let mut inner = self.inner.lock();
         let Inner {
             model,
@@ -157,13 +194,12 @@ impl LlmEngine {
         } = &mut *inner;
 
         let sys_trimmed = system_prompt.trim();
-        let raw_trimmed = raw.trim();
+        let user_trimmed = user_content.trim();
+        if user_trimmed.is_empty() {
+            bail!("no text selected");
+        }
 
-        // Build a [system, user] conversation. Wrapping the transcript in
-        // delimiters keeps the model from confusing the user instruction with
-        // the speech content, which is the same trick we used pre-Gemma-4.
-        let user_content = format!("--- TRANSCRIPTION ---\n{raw_trimmed}\n--- END ---");
-        let prompt = render_prompt(model, chat_template, sys_trimmed, &user_content)?;
+        let prompt = render_prompt(model, chat_template, sys_trimmed, user_trimmed)?;
 
         // Reset KV cache for a clean single-shot generation. Gemma 4's
         // chat template is too involved to safely cache a per-system-prompt
@@ -241,6 +277,30 @@ impl LlmEngine {
 /// is false. The older C `llama_chat_apply_template` path cannot pass that
 /// flag, so we use the OpenAI/Jinja applicator. If Jinja fails (unusual
 /// GGUF, missing template), fall back to the C applicator.
+const CONTEXT_ADDENDUM: &str = "\n\nThe user message may include text already written around the insertion point (CONTEXT BEFORE / CONTEXT AFTER). Use it only to fix likely mis-recognized words (names, jargon, spelling), match capitalization, and decide whether the new text continues a sentence. Never copy or repeat the context in your output. If the speaker verbally corrects themselves (\"scratch that\", \"I mean\", \"no wait\"), keep only the corrected version.";
+
+/// Builds the (system, user) messages for refinement. Context is only added
+/// when at least one side is non-blank.
+fn build_refine_input(
+    system_prompt: &str,
+    raw: &str,
+    context: Option<(&str, &str)>,
+) -> (String, String) {
+    let raw_trimmed = raw.trim();
+    // Wrapping the transcript in delimiters keeps the model from confusing
+    // the user instruction with the speech content.
+    let transcript = format!("--- TRANSCRIPTION ---\n{raw_trimmed}\n--- END ---");
+    match context {
+        Some((before, after)) if !before.trim().is_empty() || !after.trim().is_empty() => {
+            let user = format!(
+                "--- CONTEXT BEFORE ---\n{before}\n--- CONTEXT AFTER ---\n{after}\n{transcript}"
+            );
+            (format!("{}{CONTEXT_ADDENDUM}", system_prompt.trim()), user)
+        }
+        _ => (system_prompt.to_string(), transcript),
+    }
+}
+
 fn render_prompt(
     model: &LlamaModel,
     chat_template: &LlamaChatTemplate,
@@ -349,6 +409,23 @@ fn strip_wrapping(s: &str, open: char, close: char) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refine_input_without_context_is_unchanged() {
+        let (sys, user) = build_refine_input("sys", " hi ", None);
+        assert_eq!(sys, "sys");
+        assert_eq!(user, "--- TRANSCRIPTION ---\nhi\n--- END ---");
+        let (sys, _) = build_refine_input("sys", "hi", Some(("  ", "")));
+        assert_eq!(sys, "sys");
+    }
+
+    #[test]
+    fn refine_input_with_context_adds_blocks_and_addendum() {
+        let (sys, user) = build_refine_input("sys", "hi", Some(("Dear Sagiv,", "")));
+        assert!(sys.contains("Never copy or repeat the context"));
+        assert!(user.starts_with("--- CONTEXT BEFORE ---\nDear Sagiv,"));
+        assert!(user.ends_with("--- TRANSCRIPTION ---\nhi\n--- END ---"));
+    }
 
     #[test]
     fn clean_strips_surrounding_whitespace() {

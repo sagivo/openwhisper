@@ -199,3 +199,19 @@ What we are not picking, and why:
 - Moonshine tiny card: https://huggingface.co/UsefulSensors/moonshine-tiny
 - NVIDIA Parakeet TDT 0.6B v2 card (WER table, RTFx, 2 GB RAM): https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2
 - This repo: `scripts/download-models.sh`, `src-tauri/src/models.rs`, `src-tauri/src/whisper_engine.rs`, `README.md`
+
+---
+
+## Update 2026-12-01: in-app model catalog
+
+Settings now has a **Speech model** picker (`WHISPER_CATALOG` in `src-tauri/src/models.rs`). Every entry loads through the existing `whisper-rs` engine; sizes are HF `Content-Length`.
+
+| Badge | Model | Size |
+| --- | --- | --- |
+| Recommended | `large-v3-turbo-q5_0` | 574 MB |
+| More accurate | `large-v3-turbo-q8_0` | 874 MB |
+| Faster (English) | `distil-large-v3.5` | 1.52 GB |
+| Smallest | `small.en-q5_1` | 190 MB |
+| — | `small.en`, `base.en`, `large-v3-q5_0` | 488 MB / 148 MB / 1.08 GB |
+
+Parakeet, Qwen3-ASR and Nemotron (as in Handy) need an ONNX runtime rather than whisper.cpp, so they are not included. Adding them means a second inference backend.

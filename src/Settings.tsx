@@ -2,6 +2,37 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
+interface PolishPrompt {
+  id: string;
+  name: string;
+  system: string;
+  template: string;
+}
+
+interface WhisperModelInfo {
+  id: string;
+  name: string;
+  description: string;
+  badge: "recommended" | "accurate" | "fast" | "small" | "";
+  multilingual: boolean;
+  size: number;
+  installed: boolean;
+  selected: boolean;
+}
+
+const BADGE_LABEL: Record<string, string> = {
+  recommended: "Recommended",
+  accurate: "More accurate",
+  fast: "Faster",
+  small: "Smallest",
+};
+
+function formatSize(bytes: number): string {
+  return bytes >= 1e9
+    ? `${(bytes / 1e9).toFixed(1)} GB`
+    : `${Math.round(bytes / 1e6)} MB`;
+}
+
 interface Config {
   hotkey: string;
   whisper_model_path: string;
@@ -15,6 +46,11 @@ interface Config {
   inference_threads: number;
   idle_unload_secs: number;
   show_in_app_switcher: boolean;
+  use_context: boolean;
+  polish_hotkey: string;
+  polish_prompts: PolishPrompt[];
+  active_polish_prompt_id: string;
+  polish_enabled: boolean;
 }
 
 interface VersionInfo {
@@ -45,12 +81,15 @@ interface EngineStatus {
   hotkey: string;
   hotkey_registered: boolean;
   hotkey_error: string | null;
+  polish_hotkey: string;
+  polish_registered: boolean;
+  polish_error: string | null;
 }
 
 type CheckState = "idle" | "checking" | "ok" | "fail" | "off" | "sleeping";
 
 interface Check {
-  key: "mic" | "hotkey" | "whisper" | "llm";
+  key: "mic" | "hotkey" | "polish" | "whisper" | "llm";
   label: string;
   state: CheckState;
   detail: string | null;
@@ -81,6 +120,64 @@ export default function Settings() {
   const [savingHotkey, setSavingHotkey] = useState(false);
   const [hotkeyMsg, setHotkeyMsg] = useState<string | null>(null);
 
+  const [whisperModels, setWhisperModels] = useState<WhisperModelInfo[]>([]);
+  const [modelBusy, setModelBusy] = useState<string | null>(null);
+  const [modelPct, setModelPct] = useState<number | null>(null);
+  const [modelMsg, setModelMsg] = useState<string | null>(null);
+
+  const refreshWhisperModels = () =>
+    invoke<WhisperModelInfo[]>("list_whisper_models")
+      .then(setWhisperModels)
+      .catch((e) => setModelMsg(String(e)));
+
+  useEffect(() => {
+    refreshWhisperModels();
+    const un = listen<{ key: string; downloaded: number; total: number }>(
+      "model-progress",
+      (e) => {
+        if (e.payload.key !== "whisper-catalog" || !e.payload.total) return;
+        setModelPct(Math.round((e.payload.downloaded / e.payload.total) * 100));
+      }
+    );
+    return () => {
+      un.then((f) => f());
+    };
+  }, []);
+
+  const runModelAction = async (id: string, cmd: string) => {
+    setModelBusy(id);
+    setModelPct(null);
+    setModelMsg(null);
+    try {
+      await invoke(cmd, { id });
+    } catch (e) {
+      setModelMsg(String(e));
+    } finally {
+      setModelBusy(null);
+      setModelPct(null);
+      refreshWhisperModels();
+    }
+  };
+
+  const [polishHotkeyDraft, setPolishHotkeyDraft] = useState<string>("");
+  const [savingPolishHotkey, setSavingPolishHotkey] = useState(false);
+  const [polishHotkeyMsg, setPolishHotkeyMsg] = useState<string | null>(null);
+  const [savingPolishEnabled, setSavingPolishEnabled] = useState(false);
+
+  const [editingPolishId, setEditingPolishId] = useState<string | null>(null);
+  const [polishNameDraft, setPolishNameDraft] = useState("");
+  const [polishSystemDraft, setPolishSystemDraft] = useState("");
+  const [polishTemplateDraft, setPolishTemplateDraft] = useState("");
+  const [polishMsg, setPolishMsg] = useState<string | null>(null);
+  const [resettingPolish, setResettingPolish] = useState(false);
+
+  const [polishTestInput, setPolishTestInput] = useState(
+    "lets meet tommorow at 3, i think itll work out good."
+  );
+  const [polishTestBusy, setPolishTestBusy] = useState(false);
+  const [polishTestResult, setPolishTestResult] = useState<string | null>(null);
+  const [polishTestError, setPolishTestError] = useState<string | null>(null);
+
   const [promptDraft, setPromptDraft] = useState<string>("");
   const [savingPrompt, setSavingPrompt] = useState(false);
   const [promptMsg, setPromptMsg] = useState<string | null>(null);
@@ -94,6 +191,7 @@ export default function Settings() {
         setCfg(c);
         setHotkeyDraft(c.hotkey);
         setPromptDraft(c.refine_prompt);
+        setPolishHotkeyDraft(c.polish_hotkey ?? "Cmd+Shift+K");
         setLoadError(null);
       })
       .catch((e) => setLoadError(formatLoadError(e)));
@@ -146,6 +244,24 @@ export default function Settings() {
         ? `"${engine.hotkey}" failed to register: ${engine.hotkey_error}`
         : engine?.hotkey_registered
         ? `Listening on ${engine.hotkey}`
+        : null,
+    },
+    {
+      key: "polish",
+      label: "Polish shortcut",
+      state: !cfg?.polish_enabled
+        ? "off"
+        : engine
+        ? engine.polish_registered
+          ? "ok"
+          : "fail"
+        : "idle",
+      detail: !cfg?.polish_enabled
+        ? "Polish is disabled — enable it in Text polish."
+        : engine?.polish_error
+        ? `"${engine.polish_hotkey}" failed to register: ${engine.polish_error}`
+        : engine?.polish_registered
+        ? `Listening on ${engine.polish_hotkey}`
         : null,
     },
     {
@@ -261,6 +377,158 @@ export default function Settings() {
     }
   };
 
+  const savePolishHotkey = async () => {
+    if (!cfg) return;
+    setSavingPolishHotkey(true);
+    setPolishHotkeyMsg(null);
+    try {
+      const next = { ...cfg, polish_hotkey: polishHotkeyDraft };
+      await invoke("save_config", { config: next });
+      setCfg(next);
+      setPolishHotkeyMsg(`Saved — ${polishHotkeyDraft} now polishes the selection.`);
+      setEngine(await invoke<EngineStatus>("get_engine_status"));
+    } catch (e) {
+      setPolishHotkeyMsg(String(e));
+    } finally {
+      setSavingPolishHotkey(false);
+    }
+  };
+
+  const setPolishEnabled = async (on: boolean) => {
+    if (!cfg) return;
+    setSavingPolishEnabled(true);
+    setPolishHotkeyMsg(null);
+    const next = { ...cfg, polish_enabled: on };
+    try {
+      await invoke("save_config", { config: next });
+      setCfg(next);
+      setEngine(await invoke<EngineStatus>("get_engine_status"));
+    } catch (e) {
+      setPolishHotkeyMsg(String(e));
+    } finally {
+      setSavingPolishEnabled(false);
+    }
+  };
+
+  const savePolishList = async (next: Config, msg: string) => {
+    setPolishMsg(null);
+    try {
+      await invoke("save_config", { config: next });
+      setCfg(next);
+    } catch (e) {
+      setPolishMsg(String(e));
+      return;
+    }
+    setPolishMsg(msg);
+  };
+
+  const selectPolishPrompt = async (id: string) => {
+    if (!cfg || cfg.active_polish_prompt_id === id) return;
+    await savePolishList({ ...cfg, active_polish_prompt_id: id }, "Active rewrite style updated.");
+  };
+
+  const deletePolishPrompt = async (id: string) => {
+    if (!cfg) return;
+    const prompts = cfg.polish_prompts.filter((p) => p.id !== id);
+    if (prompts.length === 0) {
+      setPolishMsg("Keep at least one prompt.");
+      return;
+    }
+    const active = cfg.active_polish_prompt_id === id ? prompts[0].id : cfg.active_polish_prompt_id;
+    setEditingPolishId((cur) => (cur === id ? null : cur));
+    await savePolishList({ ...cfg, polish_prompts: prompts, active_polish_prompt_id: active }, "Prompt deleted.");
+  };
+
+  const startEditPolish = (id: string | null) => {
+    if (!cfg) return;
+    if (id === null) {
+      setEditingPolishId("__new");
+      setPolishNameDraft("");
+      setPolishSystemDraft("");
+      setPolishTemplateDraft("{text}");
+    } else {
+      const p = cfg.polish_prompts.find((x) => x.id === id);
+      if (!p) return;
+      setEditingPolishId(id);
+      setPolishNameDraft(p.name);
+      setPolishSystemDraft(p.system);
+      setPolishTemplateDraft(p.template);
+    }
+    setPolishMsg(null);
+  };
+
+  const savePolishPromptForm = async () => {
+    if (!cfg) return;
+    const name = polishNameDraft.trim();
+    const system = polishSystemDraft.trim();
+    const template = polishTemplateDraft.trim();
+    if (!name || !template) {
+      setPolishMsg("Name and template are required.");
+      return;
+    }
+    if (!template.includes("{text}")) {
+      setPolishMsg("Template must include {text} where the selection goes.");
+      return;
+    }
+    if (editingPolishId === "__new") {
+      const id = `polish_${Date.now()}`;
+      const prompts = [...cfg.polish_prompts, { id, name, system, template }];
+      setEditingPolishId(null);
+      await savePolishList({ ...cfg, polish_prompts: prompts }, `"${name}" added.`);
+    } else if (editingPolishId) {
+      const prompts = cfg.polish_prompts.map((p) =>
+        p.id === editingPolishId ? { ...p, name, system, template } : p
+      );
+      setEditingPolishId(null);
+      await savePolishList({ ...cfg, polish_prompts: prompts }, "Prompt updated.");
+    }
+  };
+
+  const resetPolishPrompts = async () => {
+    if (!cfg) return;
+    setResettingPolish(true);
+    setPolishMsg(null);
+    try {
+      const defs = await invoke<PolishPrompt[]>("default_polish_prompts");
+      const next = { ...cfg, polish_prompts: defs, active_polish_prompt_id: defs[0]?.id ?? "improve" };
+      await invoke("save_config", { config: next });
+      setCfg(next);
+      setEditingPolishId(null);
+      setPolishMsg("Prompts reset to defaults.");
+    } catch (e) {
+      setPolishMsg(String(e));
+    } finally {
+      setResettingPolish(false);
+    }
+  };
+
+  const runPolishTest = async () => {
+    const trimmed = polishTestInput.trim();
+    if (!trimmed || polishTestBusy) return;
+    setPolishTestBusy(true);
+    setPolishTestError(null);
+    setPolishTestResult(null);
+    try {
+      const out = await invoke<string>("polish_text", { text: trimmed, promptId: null });
+      setPolishTestResult(out.trim());
+    } catch (e) {
+      setPolishTestError(String(e));
+    } finally {
+      setPolishTestBusy(false);
+    }
+  };
+
+  const setUseContext = async (on: boolean) => {
+    if (!cfg) return;
+    const next = { ...cfg, use_context: on };
+    try {
+      await invoke("save_config", { config: next });
+      setCfg(next);
+    } catch (e) {
+      setModelMsg(String(e));
+    }
+  };
+
   const setShowInAppSwitcher = async (show: boolean) => {
     if (!cfg) return;
     setSavingSwitcher(true);
@@ -364,6 +632,82 @@ export default function Settings() {
         </div>
       </section>
 
+      {/* ---- Speech models ---- */}
+      <section className="section">
+        <div className="section-head">
+          <h2>Speech model</h2>
+        </div>
+        <div className="section-body">
+          <p className="hint">
+            Runs fully on this Mac. Turbo models are the best balance of accuracy and
+            speed; English-only models are smaller. Sizes are download size.
+          </p>
+          <div className="models">
+            {whisperModels.map((m) => (
+              <div key={m.id} className="model">
+                <div className="model-head">
+                  <div>
+                    <div className="model-name">
+                      {m.name}
+                      {m.badge && (
+                        <span className={`badge model-badge ${m.badge}`}>
+                          {BADGE_LABEL[m.badge]}
+                        </span>
+                      )}
+                    </div>
+                    <div className="model-sub">{m.description}</div>
+                    <div className="model-sub">
+                      {formatSize(m.size)} ·{" "}
+                      {m.multilingual ? "99 languages" : "English only"}
+                    </div>
+                  </div>
+                  <div className="model-actions">
+                    {modelBusy === m.id ? (
+                      <span className="badge">
+                        {modelPct !== null ? `${modelPct}%` : "Working…"}
+                      </span>
+                    ) : m.selected ? (
+                      <span className="badge ok">Selected</span>
+                    ) : m.installed ? (
+                      <button
+                        className="btn small"
+                        disabled={modelBusy !== null}
+                        onClick={() => runModelAction(m.id, "select_whisper_model")}
+                      >
+                        Select
+                      </button>
+                    ) : (
+                      <button
+                        className="btn secondary small"
+                        disabled={modelBusy !== null}
+                        onClick={() => runModelAction(m.id, "download_whisper_model")}
+                      >
+                        Download
+                      </button>
+                    )}
+                    {m.installed && modelBusy !== m.id && (
+                      <button
+                        className="btn secondary small"
+                        disabled={modelBusy !== null}
+                        onClick={() => runModelAction(m.id, "delete_whisper_model")}
+                      >
+                        Delete
+                      </button>
+                    )}
+                  </div>
+                </div>
+                {modelBusy === m.id && modelPct !== null && (
+                  <div className="bar">
+                    <div className="bar-fill" style={{ width: `${modelPct}%` }} />
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+          {modelMsg && <p className="hint">{modelMsg}</p>}
+        </div>
+      </section>
+
       {/* ---- Key binding ---- */}
       <section className="section">
         <div className="section-head">
@@ -390,6 +734,32 @@ export default function Settings() {
             Cmd+Shift+Space may conflict with other apps.
           </p>
           {hotkeyMsg && <p className="hint">{hotkeyMsg}</p>}
+        </div>
+      </section>
+
+      {/* ---- Context-aware cleanup ---- */}
+      <section className="section">
+        <div className="section-head">
+          <h2>Context-aware cleanup</h2>
+        </div>
+        <div className="section-body">
+          <label className="toggle-row">
+            <input
+              type="checkbox"
+              checked={cfg.use_context ?? true}
+              onChange={(e) => setUseContext(e.target.checked)}
+            />
+            <div>
+              <div className="toggle-label">Use surrounding text</div>
+              <p className="hint">
+                Lets the cleanup model read the text around your cursor to fix
+                misheard names and jargon and to match capitalization. It also
+                understands spoken corrections like "scratch that". Read
+                on-device via Accessibility, never from password fields, and
+                never pasted.
+              </p>
+            </div>
+          </label>
         </div>
       </section>
 
@@ -446,6 +816,170 @@ export default function Settings() {
           <p className="hint">
             Applied to the local AI that cleans up your transcripts.
           </p>
+        </div>
+      </section>
+
+      {/* ---- Text polish (TextSnap-style, local model) ---- */}
+      <section className="section">
+        <div className="section-head">
+          <h2>Text polish</h2>
+          <button
+            className="btn secondary small"
+            disabled={resettingPolish}
+            onClick={resetPolishPrompts}
+          >
+            {resettingPolish ? "Resetting…" : "Reset prompts"}
+          </button>
+        </div>
+        <div className="section-body">
+          <p className="hint">
+            Highlight text in any app, press the shortcut, and the local AI
+            rewrites it in place — grammar, tone, conciseness. Nothing leaves
+            this computer.
+          </p>
+          <label className="toggle-row">
+            <input
+              type="checkbox"
+              checked={cfg.polish_enabled}
+              disabled={savingPolishEnabled}
+              onChange={(e) => void setPolishEnabled(e.target.checked)}
+            />
+            <div>
+              <div className="toggle-label">Enable text polish</div>
+              <p className="hint">
+                When off, the polish shortcut is unregistered.
+              </p>
+            </div>
+          </label>
+          <div className="inline-field">
+            <input
+              type="text"
+              value={polishHotkeyDraft}
+              onChange={(e) => setPolishHotkeyDraft(e.target.value)}
+              placeholder="e.g. Cmd+Shift+K"
+              disabled={!cfg.polish_enabled}
+            />
+            <button
+              className="btn small"
+              disabled={
+                savingPolishHotkey || polishHotkeyDraft === cfg.polish_hotkey
+              }
+              onClick={savePolishHotkey}
+            >
+              {savingPolishHotkey ? "Saving…" : "Save"}
+            </button>
+          </div>
+          {polishHotkeyMsg && <p className="hint">{polishHotkeyMsg}</p>}
+
+          <div className="polish-list">
+            {(cfg.polish_prompts ?? []).map((p) => (
+              <div
+                key={p.id}
+                className={`polish-row${p.id === cfg.active_polish_prompt_id ? " active" : ""}`}
+              >
+                <button
+                  className="polish-main"
+                  onClick={() => void selectPolishPrompt(p.id)}
+                  title="Click to use this rewrite style"
+                >
+                  <span className="radio" aria-hidden="true" />
+                  <span className="polish-info">
+                    <span className="polish-title">{p.name}</span>
+                    <span className="polish-sub">
+                      {(p.system || p.template || "").slice(0, 72)}
+                      {(p.system || p.template || "").length > 72 ? "…" : ""}
+                    </span>
+                  </span>
+                </button>
+                <div className="polish-actions">
+                  <button
+                    className="btn secondary small"
+                    onClick={() => startEditPolish(p.id)}
+                  >
+                    Edit
+                  </button>
+                  <button
+                    className="btn secondary small"
+                    onClick={() => void deletePolishPrompt(p.id)}
+                  >
+                    Delete
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+          {editingPolishId === null && (
+            <div className="prompt-actions">
+              <button className="btn secondary small" onClick={() => startEditPolish(null)}>
+                Add prompt
+              </button>
+            </div>
+          )}
+          {editingPolishId !== null && (
+            <div className="polish-form">
+              <input
+                type="text"
+                value={polishNameDraft}
+                onChange={(e) => setPolishNameDraft(e.target.value)}
+                placeholder="Name — e.g. Make Friendly"
+              />
+              <textarea
+                value={polishSystemDraft}
+                onChange={(e) => setPolishSystemDraft(e.target.value)}
+                rows={2}
+                placeholder="System prompt — e.g. You are a friendly writing assistant. Return only the rewritten text."
+              />
+              <textarea
+                value={polishTemplateDraft}
+                onChange={(e) => setPolishTemplateDraft(e.target.value)}
+                rows={3}
+                placeholder="Template — must include {text}, e.g. Rewrite in a friendlier tone:{text}"
+              />
+              <div className="prompt-actions">
+                <button className="btn small" onClick={savePolishPromptForm}>
+                  {editingPolishId === "__new" ? "Add" : "Save"}
+                </button>
+                <button
+                  className="btn secondary small"
+                  onClick={() => setEditingPolishId(null)}
+                >
+                  Cancel
+                </button>
+                {polishMsg && <span className="hint">{polishMsg}</span>}
+              </div>
+            </div>
+          )}
+          {editingPolishId === null && polishMsg && (
+            <p className="hint">{polishMsg}</p>
+          )}
+          <p className="hint">
+            Click a style to make it active. Templates must include{" "}
+            <span className="kbd">{"{text}"}</span> where the selection goes.
+          </p>
+
+          <div className="polish-test">
+            <textarea
+              value={polishTestInput}
+              onChange={(e) => setPolishTestInput(e.target.value)}
+              rows={2}
+              placeholder="Type something messy to test the active style…"
+            />
+            <div className="prompt-actions">
+              <button
+                className="btn small"
+                disabled={polishTestBusy || !polishTestInput.trim()}
+                onClick={runPolishTest}
+              >
+                {polishTestBusy ? "Polishing…" : "Test active style"}
+              </button>
+            </div>
+            {polishTestResult && (
+              <p className="polish-result">{polishTestResult}</p>
+            )}
+            {polishTestError && (
+              <p className="hint">Test failed: {polishTestError}</p>
+            )}
+          </div>
         </div>
       </section>
     </div>

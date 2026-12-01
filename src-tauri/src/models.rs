@@ -124,7 +124,16 @@ struct ProgressEvent<'a> {
 }
 
 pub async fn download(app: AppHandle, kind: ModelKind) -> Result<PathBuf> {
-    let dest = model_path(kind);
+    download_file(app, kind.key(), kind.filename(), kind.url(), model_path(kind)).await
+}
+
+pub async fn download_file(
+    app: AppHandle,
+    key: &str,
+    filename: &str,
+    url: &str,
+    dest: PathBuf,
+) -> Result<PathBuf> {
     if dest.exists() {
         return Ok(dest);
     }
@@ -139,14 +148,14 @@ pub async fn download(app: AppHandle, kind: ModelKind) -> Result<PathBuf> {
         .build()?;
 
     let resp = client
-        .get(kind.url())
+        .get(url)
         .send()
         .await
-        .with_context(|| format!("requesting {}", kind.url()))?;
+        .with_context(|| format!("requesting {}", url))?;
     if !resp.status().is_success() {
         return Err(anyhow!(
             "download failed for {}: HTTP {}",
-            kind.filename(),
+            filename,
             resp.status()
         ));
     }
@@ -164,7 +173,7 @@ pub async fn download(app: AppHandle, kind: ModelKind) -> Result<PathBuf> {
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = tokio::time::timeout(DOWNLOAD_IDLE_TIMEOUT, stream.next())
         .await
-        .with_context(|| format!("download stalled for {}", kind.filename()))?
+        .with_context(|| format!("download stalled for {}", filename))?
     {
         let chunk = chunk.context("reading chunk")?;
         file.write_all(&chunk).await.context("writing chunk")?;
@@ -174,8 +183,8 @@ pub async fn download(app: AppHandle, kind: ModelKind) -> Result<PathBuf> {
             let _ = app.emit(
                 "model-progress",
                 ProgressEvent {
-                    key: kind.key(),
-                    filename: kind.filename(),
+                    key: key,
+                    filename: filename,
                     downloaded,
                     total,
                     done: false,
@@ -199,12 +208,147 @@ pub async fn download(app: AppHandle, kind: ModelKind) -> Result<PathBuf> {
     let _ = app.emit(
         "model-progress",
         ProgressEvent {
-            key: kind.key(),
-            filename: kind.filename(),
+            key: key,
+            filename: filename,
             downloaded,
             total,
             done: true,
         },
     );
     Ok(dest)
+}
+
+// ---------------------------------------------------------------------------
+// Whisper catalog
+// ---------------------------------------------------------------------------
+
+/// A curated, whisper.cpp-compatible speech model the user can pick from.
+/// Sizes are the exact `Content-Length` from Hugging Face (checked 2026-12-01).
+/// Everything here loads through the existing `whisper-rs` engine, so
+/// switching models needs no new inference backend.
+pub struct WhisperModel {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub filename: &'static str,
+    pub url: &'static str,
+    pub size: u64,
+    pub description: &'static str,
+    /// "recommended" | "accurate" | "fast" | "small" | "" — drives the badge.
+    pub badge: &'static str,
+    pub multilingual: bool,
+}
+
+pub const WHISPER_CATALOG: &[WhisperModel] = &[
+    WhisperModel {
+        id: "large-v3-turbo-q5_0",
+        name: "Whisper Large v3 Turbo (Q5)",
+        filename: "ggml-large-v3-turbo-q5_0.bin",
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
+        size: 574_041_195,
+        description: "Best all-around choice. Large-v3 accuracy at a fraction of the size, 99 languages.",
+        badge: "recommended",
+        multilingual: true,
+    },
+    WhisperModel {
+        id: "large-v3-turbo-q8_0",
+        name: "Whisper Large v3 Turbo (Q8)",
+        filename: "ggml-large-v3-turbo-q8_0.bin",
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin",
+        size: 874_188_075,
+        description: "Near-lossless Turbo. Pick this if Q5 ever mishears. 99 languages.",
+        badge: "accurate",
+        multilingual: true,
+    },
+    WhisperModel {
+        id: "distil-large-v3.5",
+        name: "Distil-Whisper Large v3.5",
+        filename: "ggml-distil-large-v3.5.bin",
+        url: "https://huggingface.co/distil-whisper/distil-large-v3.5-ggml/resolve/main/ggml-model.bin",
+        size: 1_519_521_155,
+        description: "Large-v3 class English accuracy with a 2-layer decoder. Fast on Apple Silicon or a GPU. English only.",
+        badge: "fast",
+        multilingual: false,
+    },
+    WhisperModel {
+        id: "small.en",
+        name: "Whisper Small (English)",
+        filename: "ggml-small.en.bin",
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en.bin",
+        size: 487_614_201,
+        description: "The previous default. Solid English dictation on any Mac.",
+        badge: "",
+        multilingual: false,
+    },
+    WhisperModel {
+        id: "small.en-q5_1",
+        name: "Whisper Small (English, Q5)",
+        filename: "ggml-small.en-q5_1.bin",
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en-q5_1.bin",
+        size: 190_098_681,
+        description: "Small.en quality in under 200 MB. Good for low disk or RAM.",
+        badge: "small",
+        multilingual: false,
+    },
+    WhisperModel {
+        id: "base.en",
+        name: "Whisper Base (English)",
+        filename: "ggml-base.en.bin",
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin",
+        size: 147_964_211,
+        description: "Lightweight and quick, but misses more words. Use as a fallback.",
+        badge: "",
+        multilingual: false,
+    },
+    WhisperModel {
+        id: "large-v3-q5_0",
+        name: "Whisper Large v3 (Q5)",
+        filename: "ggml-large-v3-q5_0.bin",
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-q5_0.bin",
+        size: 1_081_140_203,
+        description: "Full 32-layer decoder for the hardest audio and rare languages. Slower than Turbo.",
+        badge: "",
+        multilingual: true,
+    },
+];
+
+pub fn whisper_model(id: &str) -> Option<&'static WhisperModel> {
+    WHISPER_CATALOG.iter().find(|m| m.id == id)
+}
+
+impl WhisperModel {
+    pub fn path(&self) -> PathBuf {
+        models_dir().join(self.filename)
+    }
+}
+
+#[derive(Serialize)]
+pub struct WhisperModelInfo {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub badge: &'static str,
+    pub multilingual: bool,
+    pub size: u64,
+    pub installed: bool,
+    pub selected: bool,
+}
+
+pub fn whisper_catalog(selected_path: &str) -> Vec<WhisperModelInfo> {
+    WHISPER_CATALOG
+        .iter()
+        .map(|m| {
+            let path = m.path();
+            WhisperModelInfo {
+                id: m.id,
+                name: m.name,
+                description: m.description,
+                badge: m.badge,
+                multilingual: m.multilingual,
+                size: m.size,
+                installed: path.exists(),
+                selected: !selected_path.is_empty()
+                    && std::path::Path::new(selected_path) == path.as_path(),
+            }
+        })
+        .collect()
 }

@@ -44,6 +44,7 @@ enum Status {
     Recording { level: f32 },
     Transcribing,
     Refining,
+    Polishing,
     Injecting,
     Error { message: String },
 }
@@ -60,6 +61,9 @@ struct EngineStatus {
     hotkey: String,
     hotkey_registered: bool,
     hotkey_error: Option<String>,
+    polish_hotkey: String,
+    polish_registered: bool,
+    polish_error: Option<String>,
 }
 
 /// Pipeline jobs handed off from the hotkey thread.
@@ -77,6 +81,8 @@ pub struct AppState {
     job_tx: Mutex<Option<Sender<Job>>>,
     /// Tracks the currently registered hotkey for re-registration.
     current_hotkey: Mutex<Option<Shortcut>>,
+    /// Tracks the currently registered polish shortcut (TextSnap-style).
+    current_polish_hotkey: Mutex<Option<Shortcut>>,
     /// Latest known engine readiness. Mirrored to the frontend whenever it
     /// changes via the `engine-status` event.
     engine_status: Mutex<EngineStatus>,
@@ -104,6 +110,7 @@ impl AppState {
             llm: Mutex::new(None),
             job_tx: Mutex::new(None),
             current_hotkey: Mutex::new(None),
+            current_polish_hotkey: Mutex::new(None),
             engine_status: Mutex::new(EngineStatus::default()),
             last_tray_tooltip: Mutex::new(""),
             last_activity: Mutex::new(None),
@@ -135,14 +142,31 @@ fn get_config(state: State<AppState>) -> Config {
 
 #[tauri::command]
 fn save_config(app: AppHandle, state: State<AppState>, config: Config) -> Result<(), String> {
+    // Guard against the dictation and polish shortcuts colliding — the global
+    // handler couldn't tell them apart and one flow would starve the other.
+    if !config.polish_hotkey.trim().is_empty()
+        && config.polish_enabled
+        && config.polish_hotkey.trim().to_ascii_lowercase() == config.hotkey.trim().to_ascii_lowercase()
+    {
+        return Err("Polish shortcut must differ from the dictation key.".into());
+    }
     config::save(&config).map_err(|e| e.to_string())?;
-    let (old_hotkey, old_show_in_app_switcher) = {
+    let (old_hotkey, old_polish_hotkey, old_polish_enabled, old_show_in_app_switcher) = {
         let old = state.config.lock();
-        (old.hotkey.clone(), old.show_in_app_switcher)
+        (
+            old.hotkey.clone(),
+            old.polish_hotkey.clone(),
+            old.polish_enabled,
+            old.show_in_app_switcher,
+        )
     };
     *state.config.lock() = config.clone();
     if old_hotkey != config.hotkey {
         register_hotkey(&app, &config.hotkey).map_err(|e| e.to_string())?;
+    }
+    if old_polish_hotkey != config.polish_hotkey || old_polish_enabled != config.polish_enabled {
+        register_polish_hotkey(&app, &config.polish_hotkey, config.polish_enabled)
+            .map_err(|e| e.to_string())?;
     }
     if old_show_in_app_switcher != config.show_in_app_switcher {
         apply_app_switcher_visibility(&app, config.show_in_app_switcher);
@@ -292,6 +316,74 @@ fn default_prompt() -> String {
     config::DEFAULT_REFINE_PROMPT.to_string()
 }
 
+/// Factory-default polish presets (ported from TextSnap). Lets Settings offer
+/// "Reset to defaults" without duplicating the list in the frontend.
+#[tauri::command]
+fn default_polish_prompts() -> Vec<config::PolishPrompt> {
+    config::default_polish_prompts()
+}
+
+/// Refine an explicit string with the active (or specified) polish prompt
+/// using the local LLM. No clipboard involved — used by the onboarding trial
+/// and Settings smoke tests so users can try a rewrite without leaving the
+/// window.
+#[tauri::command]
+async fn polish_text(
+    app: AppHandle,
+    text: String,
+    #[allow(non_snake_case)] promptId: Option<String>,
+) -> Result<String, String> {
+    let (system, template) = {
+        let cfg = app.state::<AppState>().config.lock().clone();
+        let prompt = match promptId.as_deref() {
+            Some(id) => cfg.polish_prompts.iter().find(|p| p.id == id),
+            None => None,
+        }
+        .or_else(|| cfg.active_polish_prompt())
+        .ok_or_else(|| "No polish prompt configured".to_string())?;
+        (prompt.system.clone(), prompt.template.clone())
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("No text selected".to_string());
+    }
+    {
+        let app_load = app.clone();
+        tauri::async_runtime::spawn_blocking(move || ensure_models_loaded(&app_load))
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let llm = app
+        .state::<AppState>()
+        .llm
+        .lock()
+        .clone()
+        .ok_or_else(|| {
+            app.state::<AppState>()
+                .engine_status
+                .lock()
+                .llm_error
+                .clone()
+                .unwrap_or_else(|| "Local AI model not loaded".to_string())
+        })?;
+    let system_c = system.clone();
+    let template_c = template.clone();
+    let text_c = trimmed.to_string();
+    tauri::async_runtime::spawn_blocking(move || llm.polish(&system_c, &template_c, &text_c))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+/// Global-shortcut entry point: capture the selection in the focused app,
+/// rewrite it with the local LLM, and paste it back in place (TextSnap flow,
+/// local model). Runs on a background thread so a slow rewrite never blocks
+/// the dictation pipeline.
+#[tauri::command]
+fn polish_selection(app: AppHandle) {
+    trigger_polish(&app);
+}
+
 #[tauri::command]
 fn list_models(state: State<AppState>) -> Vec<models::ModelStatus> {
     let cfg = state.config.lock().clone();
@@ -299,6 +391,71 @@ fn list_models(state: State<AppState>) -> Vec<models::ModelStatus> {
         models::status_with_config(models::ModelKind::Whisper, &cfg.whisper_model_path),
         models::status_with_config(models::ModelKind::Llm, &cfg.llm_model_path),
     ]
+}
+
+#[tauri::command]
+fn list_whisper_models(state: State<AppState>) -> Vec<models::WhisperModelInfo> {
+    let path = state.config.lock().whisper_model_path.clone();
+    models::whisper_catalog(&path)
+}
+
+fn whisper_entry(id: &str) -> Result<&'static models::WhisperModel, String> {
+    models::whisper_model(id).ok_or_else(|| format!("unknown model: {id}"))
+}
+
+/// Point the config at a catalog model and ask the engine to reload it.
+fn select_whisper_path(app: &AppHandle, path: String) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let mut cfg = state.config.lock().clone();
+    cfg.whisper_model_path = path;
+    config::save(&cfg).map_err(|e| e.to_string())?;
+    *state.config.lock() = cfg;
+    let tx = state.job_tx.lock().clone();
+    if let Some(tx) = tx {
+        let _ = tx.try_send(Job::ReloadModels);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn select_whisper_model(app: AppHandle, id: String) -> Result<(), String> {
+    let m = whisper_entry(&id)?;
+    if !m.path().exists() {
+        return Err("Download this model first.".into());
+    }
+    select_whisper_path(&app, m.path().to_string_lossy().into_owned())
+}
+
+/// Download (if needed) and switch to a catalog model.
+#[tauri::command]
+async fn download_whisper_model(app: AppHandle, id: String) -> Result<(), String> {
+    let m = whisper_entry(&id)?;
+    models::download_file(app.clone(), "whisper-catalog", m.filename, m.url, m.path())
+        .await
+        .map_err(|e| e.to_string())?;
+    select_whisper_path(&app, m.path().to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn delete_whisper_model(app: AppHandle, id: String) -> Result<(), String> {
+    let m = whisper_entry(&id)?;
+    let path = m.path();
+    let was_selected = {
+        let state = app.state::<AppState>();
+        let cfg = state.config.lock();
+        std::path::Path::new(&cfg.whisper_model_path) == path.as_path()
+    };
+    if was_selected {
+        // Fall back to any other installed catalog model so dictation keeps working.
+        let fallback = models::WHISPER_CATALOG
+            .iter()
+            .find(|o| o.id != m.id && o.path().exists());
+        match fallback {
+            Some(o) => select_whisper_path(&app, o.path().to_string_lossy().into_owned())?,
+            None => return Err("This is your only installed model. Download another first.".into()),
+        }
+    }
+    std::fs::remove_file(&path).map_err(|e| e.to_string())
 }
 
 fn model_path_is_ready(path: &str) -> bool {
@@ -713,7 +870,7 @@ fn parse_hotkey(s: &str) -> Result<Shortcut> {
             "ctrl" | "control" => mods |= Modifiers::CONTROL,
             "alt" | "option" | "opt" => mods |= Modifiers::ALT,
             "shift" => mods |= Modifiers::SHIFT,
-            "cmdorctrl" => {
+            "cmdorctrl" | "commandorcontrol" | "commandorctrl" | "cmdorcontrol" => {
                 #[cfg(target_os = "macos")]
                 {
                     mods |= Modifiers::SUPER;
@@ -763,6 +920,13 @@ fn register_hotkey(app: &AppHandle, hotkey_str: &str) -> Result<()> {
     } else {
         (|| -> Result<()> {
             let new_shortcut = parse_hotkey(hotkey_str)?;
+            // Don't steal the polish shortcut for dictation (save_config
+            // rejects this, but a stale config file could still contain it).
+            if let Some(polish) = state.current_polish_hotkey.lock().clone() {
+                if polish == new_shortcut {
+                    anyhow::bail!("hotkey collides with the polish shortcut");
+                }
+            }
             gs.register(new_shortcut)?;
             *state.current_hotkey.lock() = Some(new_shortcut);
             Ok(())
@@ -784,6 +948,56 @@ fn register_hotkey(app: &AppHandle, hotkey_str: &str) -> Result<()> {
             Err(e) => {
                 s.hotkey_registered = false;
                 s.hotkey_error = Some(e.to_string());
+            }
+        }
+    }
+    emit_engine_status(app);
+
+    result
+}
+
+/// Register the TextSnap-style polish shortcut (Cmd+Shift+K by default).
+/// Unlike dictation this is always a press-to-run combo — it never uses the
+/// Fn listen-event path.
+fn register_polish_hotkey(app: &AppHandle, hotkey_str: &str, enabled: bool) -> Result<()> {
+    let gs = app.global_shortcut();
+    let state = app.state::<AppState>();
+    if let Some(prev) = state.current_polish_hotkey.lock().take() {
+        let _ = gs.unregister(prev);
+    }
+
+    if !enabled || hotkey_str.trim().is_empty() {
+        let mut s = state.engine_status.lock();
+        s.polish_hotkey = hotkey_str.to_string();
+        s.polish_registered = false;
+        s.polish_error = None;
+        emit_engine_status(app);
+        return Ok(());
+    }
+
+    let result = (|| -> Result<()> {
+        let new_shortcut = parse_hotkey(hotkey_str)?;
+        if let Some(dictation) = state.current_hotkey.lock().clone() {
+            if dictation == new_shortcut {
+                anyhow::bail!("polish shortcut collides with the dictation key");
+            }
+        }
+        gs.register(new_shortcut)?;
+        *state.current_polish_hotkey.lock() = Some(new_shortcut);
+        Ok(())
+    })();
+
+    {
+        let mut s = state.engine_status.lock();
+        s.polish_hotkey = hotkey_str.to_string();
+        match &result {
+            Ok(_) => {
+                s.polish_registered = true;
+                s.polish_error = None;
+            }
+            Err(e) => {
+                s.polish_registered = false;
+                s.polish_error = Some(e.to_string());
             }
         }
     }
@@ -1054,6 +1268,23 @@ fn run_pipeline(app: &AppHandle, samples: Vec<f32>) -> Result<()> {
         None
     };
 
+    // Read the text around the caret BEFORE anything is pasted (the fast path
+    // pastes the raw transcript first, which would pollute the context).
+    let text_context = if llm.is_some() && cfg.use_context && !setup_visible(app) {
+        injector::focused_text_context()
+    } else {
+        None
+    };
+    if let Some(c) = &text_context {
+        emit_log(
+            app,
+            &format!("Context: {} chars before, {} after", c.before.chars().count(), c.after.chars().count()),
+        );
+    }
+    let ctx_pair = text_context
+        .as_ref()
+        .map(|c| (c.before.as_str(), c.after.as_str()));
+
     // Fast path: if refinement is enabled AND fast_paste is on AND we have an
     // LLM loaded, paste the raw transcript immediately so the user sees text
     // appear with no perceptible delay, then run the LLM in this thread and
@@ -1093,7 +1324,7 @@ fn run_pipeline(app: &AppHandle, samples: Vec<f32>) -> Result<()> {
 
         emit_status(app, Status::Refining);
         let refine_start = std::time::Instant::now();
-        let refined_result = llm.refine(&cfg.refine_prompt, &raw);
+        let refined_result = llm.refine_with_context(&cfg.refine_prompt, &raw, ctx_pair);
         let elapsed = refine_start.elapsed();
 
         // If refinement took too long, the user has likely moved on (started
@@ -1136,7 +1367,7 @@ fn run_pipeline(app: &AppHandle, samples: Vec<f32>) -> Result<()> {
     // Slow path: classic refine-then-paste.
     let final_text = if let Some(llm) = llm {
         emit_status(app, Status::Refining);
-        match llm.refine(&cfg.refine_prompt, &raw) {
+        match llm.refine_with_context(&cfg.refine_prompt, &raw, ctx_pair) {
             Ok(refined) if !refined.trim().is_empty() => refined,
             Ok(_) => raw,
             Err(e) => {
@@ -1180,7 +1411,22 @@ fn run_pipeline(app: &AppHandle, samples: Vec<f32>) -> Result<()> {
 // Hotkey -> recording state machine
 // ---------------------------------------------------------------------------
 
-fn on_hotkey(app: &AppHandle, _shortcut: &Shortcut, event: ShortcutEvent) {
+fn on_hotkey(app: &AppHandle, shortcut: &Shortcut, event: ShortcutEvent) {
+    // The global-shortcut plugin funnels every combo through this one handler,
+    // so compare against the registered polish shortcut first. Polish is
+    // press-to-run; dictation is hold-to-talk (press/release).
+    let is_polish = app
+        .state::<AppState>()
+        .current_polish_hotkey
+        .lock()
+        .clone()
+        .is_some_and(|p| &p == shortcut);
+    if is_polish {
+        if event.state() == ShortcutState::Pressed {
+            trigger_polish(app);
+        }
+        return;
+    }
     on_hotkey_state(app, event.state() == ShortcutState::Pressed);
 }
 
@@ -1224,6 +1470,144 @@ fn on_hotkey_state(app: &AppHandle, pressed: bool) {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// TextSnap-style polish flow (local LLM)
+// ---------------------------------------------------------------------------
+
+/// Entry point for the polish global shortcut and the tray menu item.
+/// Spawns a background thread: copy selection → local-LLM rewrite → paste
+/// back in place. A slow rewrite never blocks the dictation pipeline because
+/// this doesn't go through the `Job::Process` queue.
+fn trigger_polish(app: &AppHandle) {
+    let cfg = app.state::<AppState>().config.lock().clone();
+    if !cfg.polish_enabled {
+        return;
+    }
+    if app.state::<AppState>().recorder.is_recording() {
+        emit_status(
+            app,
+            Status::Error {
+                message: "Finish dictating before polishing text.".into(),
+            },
+        );
+        return;
+    }
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        // When the setup window itself is focused, the onboarding trial card
+        // owns the shortcut (it calls `polish_text` directly on the selected
+        // sample). Skipping here avoids running the same rewrite twice.
+        if handle
+            .get_webview_window("setup")
+            .and_then(|w| w.is_focused().ok())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        if let Err(e) = run_polish_selection(&handle) {
+            let msg = e.to_string();
+            // "No text selected" is a normal no-op (user hit the shortcut
+            // without a selection) — log quietly and return to idle instead
+            // of flashing a loud error.
+            if msg.contains("No text selected") || msg.contains("no text selected") {
+                emit_log(&handle, "Polish: no text selected; skipping.");
+                emit_status(&handle, Status::Idle);
+            } else {
+                emit_log(&handle, &format!("Polish failed: {msg}"));
+                emit_status(&handle, Status::Error { message: msg });
+                std::thread::sleep(Duration::from_millis(1500));
+                emit_status(&handle, Status::Idle);
+            }
+        }
+    });
+}
+
+fn run_polish_selection(app: &AppHandle) -> Result<()> {
+    let cfg = app.state::<AppState>().config.lock().clone();
+    let (system, template, prompt_name) = cfg
+        .active_polish_prompt()
+        .map(|p| (p.system.clone(), p.template.clone(), p.name.clone()))
+        .ok_or_else(|| anyhow!("No polish prompt configured"))?;
+
+    // Snapshot the clipboard so we can tell a real selection apart from a
+    // failed copy (clipboard unchanged) and restore it before the LLM runs.
+    let original = injector::snapshot_clipboard();
+
+    // Ask the focused app to copy its selection (TextSnap does this via
+    // `System Events → keystroke "c" using command down`; we synthesize the
+    // same shortcut via enigo so it works without osascript).
+    std::thread::sleep(Duration::from_millis(150));
+    injector::send_copy()?;
+    std::thread::sleep(Duration::from_millis(250));
+
+    let selected = injector::read_clipboard_text().unwrap_or_default();
+    let selected_trimmed = selected.trim().to_string();
+    let original_trimmed = original.as_deref().unwrap_or("").trim().to_string();
+
+    // Put the user's clipboard back right away (mirrors TextSnap) so the
+    // seconds-long LLM run doesn't leave the selection sitting on it.
+    if let Some(prev) = original.clone() {
+        let _ = injector::write_clipboard_text(&prev);
+    }
+
+    if selected_trimmed.is_empty() || selected_trimmed == original_trimmed {
+        anyhow::bail!("No text selected — highlight text, then press {}", cfg.polish_hotkey);
+    }
+    // Guard against pasting a novel back: selections are capped at what fits
+    // comfortably in the 2048-token refinement window alongside the prompt.
+    if selected_trimmed.len() > 4000 {
+        anyhow::bail!("Selection is too long to polish (max ~4000 characters).");
+    }
+
+    emit_log(
+        app,
+        &format!("Polishing {} chars with '{prompt_name}'", selected_trimmed.len()),
+    );
+    emit_status(app, Status::Polishing);
+
+    ensure_models_loaded(app);
+    let llm = app
+        .state::<AppState>()
+        .llm
+        .lock()
+        .clone()
+        .ok_or_else(|| anyhow!("Local AI model not loaded. Open Settings to configure."))?;
+    let polished = llm.polish(&system, &template, &selected_trimmed)?;
+    if polished.trim().is_empty() || polished.trim() == selected_trimmed {
+        emit_log(app, "Polish returned empty/identical text; leaving selection.");
+        emit_status(app, Status::Idle);
+        return Ok(());
+    }
+
+    if setup_visible(app) {
+        let _ = app.emit("polish-result", polished.clone());
+        emit_status(app, Status::Idle);
+        return Ok(());
+    }
+
+    emit_status(app, Status::Injecting);
+    emit_log(app, &format!("Pasting polished text: {polished}"));
+    if !accessibility_ready(app) {
+        injector::copy_to_clipboard(&polished)?;
+        return Ok(());
+    }
+    // Manual restore: paste_sync leaves the polished text on the clipboard;
+    // restore the pre-copy contents afterwards when the user asked for it.
+    // (type_text's automatic restore would snapshot the *selection* instead
+    // of the original, so we can't use it here.)
+    let units = injector::paste_sync(&polished)?;
+    emit_log(app, &format!("Polish paste OK ({units} units)"));
+    if cfg.restore_clipboard {
+        if let Some(prev) = original {
+            injector::restore_clipboard_async(prev);
+        }
+    }
+
+    std::thread::sleep(Duration::from_millis(150));
+    emit_status(app, Status::Idle);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1283,6 +1667,7 @@ fn update_tray(app: &AppHandle, status: &Status) {
         Status::Recording { .. } => "Recording… click to stop",
         Status::Transcribing => "Transcribing",
         Status::Refining => "Refining",
+        Status::Polishing => "Polishing selection",
         Status::Injecting => "Pasting",
         Status::Error { .. } => "Error — see logs",
     };
@@ -1451,11 +1836,22 @@ pub fn run() {
                 log::error!("failed to register hotkey '{hk}': {e}");
             }
 
+            // Register the TextSnap-style polish shortcut alongside dictation.
+            let (polish_hk, polish_on) = {
+                let cfg = handle.state::<AppState>().config.lock().clone();
+                (cfg.polish_hotkey.clone(), cfg.polish_enabled)
+            };
+            if let Err(e) = register_polish_hotkey(&handle, &polish_hk, polish_on) {
+                log::error!("failed to register polish hotkey '{polish_hk}': {e}");
+            }
+
             // System tray: left-click toggles dictation, right-click shows menu.
             use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
             use tauri::tray::TrayIconBuilder;
             let dictate_item =
                 MenuItem::with_id(app, "dictate", "Start / Stop Dictation", true, None::<&str>)?;
+            let polish_item =
+                MenuItem::with_id(app, "polish", "Polish Selected Text", true, None::<&str>)?;
             let open_item = MenuItem::with_id(app, "open", "Open Settings…", true, None::<&str>)?;
             let restart_item =
                 MenuItem::with_id(app, "restart-update", "Restart to Update", false, None::<&str>)?;
@@ -1469,6 +1865,7 @@ pub fn run() {
                 app,
                 &[
                     &dictate_item,
+                    &polish_item,
                     &open_item,
                     &sep1,
                     &about_item,
@@ -1504,6 +1901,7 @@ pub fn run() {
                 .show_menu_on_left_click(true)
                 .on_menu_event(move |app, event| match event.id().as_ref() {
                     "dictate" => toggle_dictation(app),
+                    "polish" => trigger_polish(app),
                     "open" => open_settings(app.clone()),
                     "restart-update" => {
                         if app.state::<AppState>().pending_update.lock().is_some() {
@@ -1568,8 +1966,15 @@ pub fn run() {
             relaunch_app,
             test_dictate,
             list_models,
+            list_whisper_models,
+            select_whisper_model,
+            download_whisper_model,
+            delete_whisper_model,
             check_mic,
             default_prompt,
+            default_polish_prompts,
+            polish_text,
+            polish_selection,
             download_model,
             get_engine_status,
             start_setup,
@@ -1619,6 +2024,12 @@ mod tests {
     fn parses_letter_and_digit_keys() {
         assert!(parse_hotkey("Ctrl+a").is_ok());
         assert!(parse_hotkey("Ctrl+5").is_ok());
+    }
+
+    #[test]
+    fn parses_polish_default_hotkey() {
+        assert!(parse_hotkey("Cmd+Shift+K").is_ok());
+        assert!(parse_hotkey("CommandOrControl+Shift+K").is_ok());
     }
 
     #[test]

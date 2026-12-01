@@ -8,14 +8,20 @@ interface Config {
   refine_prompt: string;
   use_llm_refinement: boolean;
   language: string;
+  polish_hotkey?: string;
+  polish_enabled?: boolean;
 }
 
 export default function Help() {
   const [hotkey, setHotkey] = useState<string>("Fn");
+  const [polishHotkey, setPolishHotkey] = useState<string>("Cmd+Shift+K");
 
   useEffect(() => {
     invoke<Config>("get_config")
-      .then((c) => setHotkey(c.hotkey || "Fn"))
+      .then((c) => {
+        setHotkey(c.hotkey || "Fn");
+        setPolishHotkey(c.polish_hotkey || "Cmd+Shift+K");
+      })
       .catch(() => {});
   }, []);
 
@@ -59,6 +65,29 @@ export default function Help() {
         </li>
       </ol>
 
+      <h2>Polishing text</h2>
+      <ol className="help-list">
+        <li>
+          <strong>Highlight</strong> any text in any app, then press{" "}
+          <span className="kbd">{polishHotkey}</span>.
+        </li>
+        <li>
+          OpenWhisper copies the selection, rewrites it with the{" "}
+          <strong>local AI model</strong> using your active rewrite style
+          (Improve, Fix Grammar, Make Concise…), and pastes it back in
+          place.
+        </li>
+        <li>
+          If no text field is focused, the polished text lands on your{" "}
+          <strong>clipboard</strong> — just press{" "}
+          <span className="kbd">Cmd+V</span>.
+        </li>
+        <li>
+          Change the shortcut or pick a different rewrite style in{" "}
+          <em>Settings → Text polish</em>. Everything runs locally.
+        </li>
+      </ol>
+
       <h2>Menu bar</h2>
       <ul className="help-list">
         <li>
@@ -99,6 +128,13 @@ export default function Help() {
           <strong>Test (record 3s)</strong> — captures three seconds from the
           mic and shows the result in the log without pasting. Handy for
           verifying mic, models, and language settings.
+        </li>
+        <li>
+          <strong>Text polish</strong> — the{" "}
+          <span className="kbd">{polishHotkey}</span> shortcut and the list
+          of rewrite styles (each template must contain{" "}
+          <span className="kbd">{"{text}"}</span>). Use{" "}
+          <em>Test active style</em> to try one without leaving Settings.
         </li>
       </ul>
 

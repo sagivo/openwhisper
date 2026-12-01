@@ -150,6 +150,51 @@ pub fn copy_to_clipboard(text: &str) -> Result<()> {
     set_clipboard(text)
 }
 
+/// Read the current clipboard text. Used by the polish flow to capture the
+/// user's selection after synthesizing Cmd+C.
+pub fn read_clipboard_text() -> Result<String> {
+    read_clipboard()
+}
+
+/// Overwrite the clipboard without any paste. Used by the polish flow to put
+/// the user's original clipboard back immediately after capturing the
+/// selection (mirrors TextSnap, which restores before running the LLM).
+pub fn write_clipboard_text(text: &str) -> Result<()> {
+    set_clipboard(text)
+}
+
+/// Synthesize the platform copy shortcut (Cmd+C on macOS). Used by the
+/// polish flow to capture the currently selected text in any app.
+///
+/// Must use the raw `C` keycode on macOS for the same reason as
+/// `send_paste` (see below): `Key::Unicode` goes through TSM and SIGTRAPs
+/// off the main thread.
+pub fn send_copy() -> Result<()> {
+    let mut enigo =
+        Enigo::new(&Settings::default()).map_err(|e| anyhow::anyhow!("enigo init: {e}"))?;
+
+    #[cfg(target_os = "macos")]
+    let modifier = Key::Meta;
+    #[cfg(not(target_os = "macos"))]
+    let modifier = Key::Control;
+
+    #[cfg(target_os = "macos")]
+    let c_key = Key::Other(0x08); // kVK_ANSI_C
+    #[cfg(not(target_os = "macos"))]
+    let c_key = Key::Unicode('c');
+
+    enigo
+        .key(modifier, Direction::Press)
+        .map_err(|e| anyhow::anyhow!("press mod: {e}"))?;
+    enigo
+        .key(c_key, Direction::Click)
+        .map_err(|e| anyhow::anyhow!("press c: {e}"))?;
+    enigo
+        .key(modifier, Direction::Release)
+        .map_err(|e| anyhow::anyhow!("release mod: {e}"))?;
+    Ok(())
+}
+
 fn read_clipboard() -> Result<String> {
     let mut cb = arboard::Clipboard::new().map_err(|e| anyhow::anyhow!("clipboard: {e}"))?;
     cb.get_text()
@@ -202,6 +247,51 @@ fn send_paste() -> Result<()> {
 // Focused-element detection
 // ---------------------------------------------------------------------------
 
+/// Text on either side of the caret in the focused field. Used only as
+/// reference for the local refiner; it is never pasted anywhere.
+#[derive(Clone, Debug, Default)]
+pub struct TextContext {
+    pub before: String,
+    pub after: String,
+}
+
+/// Max characters kept on each side of the caret.
+const CONTEXT_BEFORE_CHARS: usize = 600;
+const CONTEXT_AFTER_CHARS: usize = 300;
+
+/// Best-effort read of the text around the caret in the focused field.
+/// `None` when unavailable (no Accessibility permission, a secure/password
+/// field, an app that doesn't expose its text, or a non-macOS platform).
+pub fn focused_text_context() -> Option<TextContext> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::focused_text_context()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Slice `text` around a caret given in UTF-16 units (what AX reports),
+/// keeping at most the last `CONTEXT_BEFORE_CHARS` before and the first
+/// `CONTEXT_AFTER_CHARS` after. Any selected text is dropped, since a paste
+/// will replace it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn split_context(text: &str, sel_start: usize, sel_len: usize) -> TextContext {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let start = sel_start.min(units.len());
+    let end = (start + sel_len).min(units.len());
+    let before = String::from_utf16_lossy(&units[..start]);
+    let after = String::from_utf16_lossy(&units[end..]);
+    let before: String = {
+        let n = before.chars().count();
+        before.chars().skip(n.saturating_sub(CONTEXT_BEFORE_CHARS)).collect()
+    };
+    let after: String = after.chars().take(CONTEXT_AFTER_CHARS).collect();
+    TextContext { before, after }
+}
+
 /// Returns `Some(true)` if the focused UI element accepts text input,
 /// `Some(false)` if we're confident it doesn't, and `None` if we can't tell
 /// (e.g. accessibility permissions missing, or non-macOS without detection).
@@ -241,6 +331,61 @@ mod macos {
             settable: *mut bool,
         ) -> AXError;
         fn AXIsProcessTrusted() -> bool;
+        fn AXValueGetValue(value: CFTypeRef, kind: i32, out: *mut c_void) -> bool;
+    }
+
+    /// `kAXValueTypeCFRange`
+    const KAXVALUE_TYPE_CFRANGE: i32 = 4;
+
+    pub fn focused_text_context() -> Option<super::TextContext> {
+        unsafe {
+            if !AXIsProcessTrusted() {
+                return None;
+            }
+            let system = AXUIElementCreateSystemWide();
+            if system.is_null() {
+                return None;
+            }
+            let focused = copy_attr(system, "AXFocusedUIElement");
+            CFRelease(system as CFTypeRef);
+            let focused = focused? as AXUIElementRef;
+
+            let result = (|| {
+                // Never read password fields.
+                let role = copy_attr_string(focused, "AXRole");
+                let subrole = copy_attr_string(focused, "AXSubrole");
+                if role.as_deref() == Some("AXSecureTextField")
+                    || subrole.as_deref() == Some("AXSecureTextField")
+                {
+                    return None;
+                }
+                let text = copy_attr_string(focused, "AXValue")?;
+                if text.trim().is_empty() {
+                    return None;
+                }
+                let range_ref = copy_attr(focused, "AXSelectedTextRange")?;
+                let mut range = core_foundation_sys::base::CFRange {
+                    location: 0,
+                    length: 0,
+                };
+                let ok = AXValueGetValue(
+                    range_ref,
+                    KAXVALUE_TYPE_CFRANGE,
+                    &mut range as *mut _ as *mut c_void,
+                );
+                CFRelease(range_ref);
+                if !ok || range.location < 0 || range.length < 0 {
+                    return None;
+                }
+                Some(super::split_context(
+                    &text,
+                    range.location as usize,
+                    range.length as usize,
+                ))
+            })();
+            CFRelease(focused as CFTypeRef);
+            result
+        }
     }
 
     pub fn focused_is_editable() -> Option<bool> {
@@ -351,4 +496,42 @@ mod macos {
     // Silence dead-code warning if CFType import is otherwise unused.
     #[allow(dead_code)]
     fn _force_link(_t: CFType) {}
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+
+    #[test]
+    fn splits_around_caret() {
+        let c = split_context("hello world foo", 6, 0);
+        assert_eq!(c.before, "hello ");
+        assert_eq!(c.after, "world foo");
+    }
+
+    #[test]
+    fn drops_selection() {
+        let c = split_context("hello world foo", 6, 5);
+        assert_eq!(c.before, "hello ");
+        assert_eq!(c.after, " foo");
+    }
+
+    #[test]
+    fn utf16_offsets_with_emoji() {
+        // 😀 is two UTF-16 units; caret after it is offset 2.
+        let c = split_context("😀abc", 2, 0);
+        assert_eq!(c.before, "😀");
+        assert_eq!(c.after, "abc");
+    }
+
+    #[test]
+    fn clamps_out_of_range_and_trims_long_context() {
+        let long = "a".repeat(2000);
+        let c = split_context(&long, 1000, 0);
+        assert_eq!(c.before.chars().count(), CONTEXT_BEFORE_CHARS);
+        assert_eq!(c.after.chars().count(), CONTEXT_AFTER_CHARS);
+        let c = split_context("hi", 99, 5);
+        assert_eq!(c.before, "hi");
+        assert_eq!(c.after, "");
+    }
 }

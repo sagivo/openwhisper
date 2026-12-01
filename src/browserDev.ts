@@ -72,6 +72,11 @@ const BROWSER_CONFIG = {
   inference_threads: 0,
   idle_unload_secs: 600,
   show_in_app_switcher: false,
+  use_context: true,
+  polish_hotkey: "Cmd+Shift+K",
+  polish_enabled: true,
+  active_polish_prompt_id: "improve",
+  polish_prompts: [{ id: "improve", name: "Improve Writing" }],
 };
 
 /** Browser-only stand-in so `npm run dev` can render the UI without Tauri. */
@@ -95,6 +100,11 @@ export function installBrowserMocks() {
           await emit("dictation-result", "Hello from OpenWhisper");
           return null;
         })();
+      case "polish_text":
+        return (async () => {
+          await sleep(600);
+          return "Let's meet tomorrow at 3 — I think it'll work out well.";
+        })();
       case "get_engine_status":
         return {
           whisper_loaded: false,
@@ -105,6 +115,15 @@ export function installBrowserMocks() {
           hotkey_registered: false,
           hotkey_error: null,
         };
+      case "list_whisper_models":
+        return [
+          { id: "large-v3-turbo-q5_0", name: "Whisper Large v3 Turbo (Q5)", description: "Best all-around choice.", badge: "recommended", multilingual: true, size: 574041195, installed: false, selected: false },
+          { id: "small.en", name: "Whisper Small (English)", description: "The previous default.", badge: "", multilingual: false, size: 487614201, installed: true, selected: true },
+        ];
+      case "select_whisper_model":
+      case "download_whisper_model":
+      case "delete_whisper_model":
+        return null;
       case "list_models":
         return [
           {

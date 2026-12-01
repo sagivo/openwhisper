@@ -2,6 +2,69 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PolishPrompt {
+    pub id: String,
+    pub name: String,
+    pub system: String,
+    pub template: String,
+}
+
+impl PolishPrompt {
+    pub fn render(&self, text: &str) -> String {
+        self.template.replace("{text}", text)
+    }
+}
+
+pub fn default_polish_hotkey() -> String {
+    "Cmd+Shift+K".to_string()
+}
+
+pub fn default_active_polish_prompt() -> String {
+    "improve".to_string()
+}
+
+pub fn default_polish_prompts() -> Vec<PolishPrompt> {
+    vec![
+        PolishPrompt {
+            id: "improve".into(),
+            name: "Improve Writing".into(),
+            system: "You are a concise writing assistant. Return only the improved text with no preamble or explanation.".into(),
+            template: "Improve the following text:\n\n{text}".into(),
+        },
+        PolishPrompt {
+            id: "grammar".into(),
+            name: "Fix Grammar".into(),
+            system: "You are a grammar expert. Return only the corrected text with no preamble or explanation.".into(),
+            template: "Fix the grammar and spelling in the following text:\n\n{text}".into(),
+        },
+        PolishPrompt {
+            id: "concise".into(),
+            name: "Make Concise".into(),
+            system: "You are a concise writing assistant. Return only the shortened text with no preamble or explanation.".into(),
+            template: "Make the following text more concise while preserving its meaning:\n\n{text}".into(),
+        },
+        PolishPrompt {
+            id: "friendly".into(),
+            name: "Make Friendly".into(),
+            system: "You are a friendly writing assistant. Return only the rewritten text with no preamble or explanation.".into(),
+            template: "Rewrite the following text in a friendlier, warmer tone:\n\n{text}".into(),
+        },
+        PolishPrompt {
+            id: "professional".into(),
+            name: "Make Professional".into(),
+            system: "You are a professional writing assistant. Return only the rewritten text with no preamble or explanation.".into(),
+            template: "Rewrite the following text in a more professional tone:\n\n{text}".into(),
+        },
+        PolishPrompt {
+            id: "simplify".into(),
+            name: "Simplify".into(),
+            system: "You are a writing assistant that simplifies text. Return only the simplified text with no preamble or explanation.".into(),
+            template: "Simplify the following text so it is easy to understand:\n\n{text}".into(),
+        },
+    ]
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
     pub hotkey: String,
     pub whisper_model_path: String,
@@ -53,6 +116,33 @@ pub struct Config {
     /// unless the user opts in.
     #[serde(default)]
     pub show_in_app_switcher: bool,
+
+    /// Give the refiner the text around the cursor (read via Accessibility,
+    /// never from password fields) so it can fix mishearings and match the
+    /// surrounding terminology. Stays on-device. On by default.
+    #[serde(default = "default_use_context")]
+    pub use_context: bool,
+
+    /// Global shortcut that polishes the currently selected text in any app
+    /// (TextSnap-style: copy selection → local LLM rewrite → paste back).
+    /// Defaults to Cmd+Shift+K. Editable in Settings.
+    #[serde(default = "default_polish_hotkey")]
+    pub polish_hotkey: String,
+
+    /// Rewrite presets for the polish flow. Each has a `{text}` placeholder
+    /// where the selection goes. Ported from TextSnap's defaults; the LLM
+    /// here is local instead of an online model.
+    #[serde(default = "default_polish_prompts")]
+    pub polish_prompts: Vec<PolishPrompt>,
+
+    /// Id of the active entry in `polish_prompts`.
+    #[serde(default = "default_active_polish_prompt")]
+    pub active_polish_prompt_id: String,
+
+    /// Master switch for the polish flow. Off hides it from onboarding and
+    /// unregisters the shortcut.
+    #[serde(default = "default_polish_enabled")]
+    pub polish_enabled: bool,
 }
 
 impl Default for Config {
@@ -70,7 +160,32 @@ impl Default for Config {
             inference_threads: 0,
             idle_unload_secs: default_idle_unload_secs(),
             show_in_app_switcher: false,
+            use_context: default_use_context(),
+            polish_hotkey: default_polish_hotkey(),
+            polish_prompts: default_polish_prompts(),
+            active_polish_prompt_id: default_active_polish_prompt(),
+            polish_enabled: true,
         }
+    }
+}
+
+pub fn default_use_context() -> bool {
+    true
+}
+
+pub fn default_polish_enabled() -> bool {
+    true
+}
+
+impl Config {
+    pub fn active_polish_prompt(&self) -> Option<&PolishPrompt> {
+        if self.polish_prompts.is_empty() {
+            return None;
+        }
+        self.polish_prompts
+            .iter()
+            .find(|p| p.id == self.active_polish_prompt_id)
+            .or_else(|| self.polish_prompts.first())
     }
 }
 
@@ -153,6 +268,26 @@ pub fn load() -> Config {
             }
         }
     }
+    // Backfill polish defaults for configs written before the TextSnap port.
+    // serde(default) already covers missing keys on parse, but an existing
+    // file may carry an explicitly empty list/hotkey — repair those here.
+    if cfg.polish_prompts.is_empty() {
+        cfg.polish_prompts = default_polish_prompts();
+    }
+    if cfg.polish_hotkey.trim().is_empty() {
+        cfg.polish_hotkey = default_polish_hotkey();
+    }
+    if cfg
+        .polish_prompts
+        .iter()
+        .all(|p| p.id != cfg.active_polish_prompt_id)
+    {
+        cfg.active_polish_prompt_id = cfg
+            .polish_prompts
+            .first()
+            .map(|p| p.id.clone())
+            .unwrap_or_else(default_active_polish_prompt);
+    }
     cfg
 }
 
@@ -185,5 +320,33 @@ mod tests {
         )
         .unwrap();
         assert!(!cfg.show_in_app_switcher);
+    }
+
+    #[test]
+    fn polish_defaults_backfilled_for_old_configs() {
+        let cfg: Config = serde_json::from_str(
+            r#"{
+                "hotkey": "Fn",
+                "whisper_model_path": "",
+                "llm_model_path": "",
+                "refine_prompt": "x",
+                "use_llm_refinement": true,
+                "language": "auto"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.polish_hotkey, "Cmd+Shift+K");
+        assert_eq!(cfg.polish_prompts.len(), 6);
+        assert_eq!(cfg.active_polish_prompt_id, "improve");
+        assert!(cfg.polish_enabled);
+        assert!(cfg.active_polish_prompt().is_some());
+    }
+
+    #[test]
+    fn polish_template_renders_selection() {
+        let prompts = default_polish_prompts();
+        let improve = prompts.iter().find(|p| p.id == "improve").unwrap();
+        assert!(improve.render("hello").contains("hello"));
+        assert!(!improve.render("hello").contains("{text}"));
     }
 }

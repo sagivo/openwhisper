@@ -29,6 +29,10 @@ interface ModelProgress {
 interface Config {
   hotkey: string;
   use_llm_refinement: boolean;
+  polish_hotkey?: string;
+  polish_enabled?: boolean;
+  active_polish_prompt_id?: string;
+  polish_prompts?: { id: string; name: string }[];
 }
 
 interface HotkeyAccess {
@@ -141,6 +145,66 @@ function accessCopy(accessibility: boolean, inputMonitoring: boolean): string {
   return "Allow Input Monitoring in System Settings so OpenWhisper can hear the key, then click it again.";
 }
 
+const POLISH_SAMPLE = "lets meet tommorow at 3, i think itll work out good.";
+
+const STAGE_META: Record<
+  Exclude<Stage, "ready" | "error">,
+  { emoji: string; label: string }
+> = {
+  starting: { emoji: "👋", label: "Getting ready" },
+  whisper: { emoji: "👂", label: "Speech model" },
+  llm: { emoji: "✨", label: "Local AI model" },
+  load: { emoji: "⚡", label: "Warming up" },
+  mic: { emoji: "🎙️", label: "Microphone" },
+  accessibility: { emoji: "⌨️", label: "Paste access" },
+};
+
+const SETUP_TIPS = [
+  "Hold the key in any app — notes, mail, chat — and just talk.",
+  "Speak naturally. The local AI cleans up filler words for you.",
+  "Nothing you say ever leaves this computer.",
+  "Highlight messy text and polish it with one shortcut.",
+];
+
+function matchesShortcut(e: KeyboardEvent | React.KeyboardEvent, accel: string): boolean {
+  const parts = accel.split("+").map((p) => p.trim().toLowerCase());
+  const has = (...names: string[]) => names.some((n) => parts.includes(n));
+  const cmdOrCtrl = has("commandorcontrol", "commandorctrl", "cmdorcontrol", "cmdorctrl");
+  const wantMeta = cmdOrCtrl || has("cmd", "command", "meta", "super", "win");
+  const wantAlt = has("alt", "option", "opt");
+  const wantShift = has("shift");
+  const mods = new Set([
+    "commandorcontrol",
+    "commandorctrl",
+    "cmdorcontrol",
+    "cmdorctrl",
+    "cmd",
+    "command",
+    "meta",
+    "super",
+    "win",
+    "ctrl",
+    "control",
+    "alt",
+    "option",
+    "opt",
+    "shift",
+  ]);
+  const key = parts.find((p) => !mods.has(p));
+  if (!key) return false;
+  // CmdOrCtrl-style shortcuts accept either Meta or Ctrl (macOS vs other OS).
+  if (cmdOrCtrl) {
+    if (!(e.metaKey || e.ctrlKey)) return false;
+  } else {
+    if (wantMeta !== e.metaKey) return false;
+    if (has("ctrl", "control") !== e.ctrlKey) return false;
+  }
+  if (wantAlt !== e.altKey) return false;
+  if (wantShift !== e.shiftKey) return false;
+  const pressed = e.key === " " ? "space" : e.key.length === 1 ? e.key.toLowerCase() : e.key.toLowerCase();
+  return pressed === key;
+}
+
 function Waveform() {
   return (
     <div className="setup-wave" aria-hidden="true">
@@ -151,8 +215,10 @@ function Waveform() {
   );
 }
 
-function ConfettiBurst({ play }: { play: number }) {
+function ConfettiBurst({ play, big }: { play: number; big?: boolean }) {
   const ref = useRef<HTMLCanvasElement>(null);
+  const bigRef = useRef(big);
+  bigRef.current = big;
 
   useEffect(() => {
     if (!play) return;
@@ -161,24 +227,40 @@ function ConfettiBurst({ play }: { play: number }) {
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
+    const celebratory = bigRef.current;
     const dpr = window.devicePixelRatio || 1;
     const rect = canvas.getBoundingClientRect();
     canvas.width = rect.width * dpr;
     canvas.height = rect.height * dpr;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    const colors = ["#7c6cff", "#a78bfa", "#5eead4", "#f5f5f7", "#f9a8d4"];
-    const pieces = Array.from({ length: 80 }, () => ({
-      x: rect.width * 0.5 + (Math.random() - 0.5) * 36,
-      y: 88,
-      vx: (Math.random() - 0.5) * 10,
-      vy: -5 - Math.random() * 8,
-      w: 4 + Math.random() * 5,
-      h: 6 + Math.random() * 7,
-      rot: Math.random() * Math.PI,
-      vr: (Math.random() - 0.5) * 0.28,
-      color: colors[Math.floor(Math.random() * colors.length)]!,
-    }));
-    const g = 0.17;
+    const colors = ["#7c6cff", "#a78bfa", "#5eead4", "#f5f5f7", "#f9a8d4", "#fbbf24"];
+    const count = celebratory ? 170 : 80;
+    const duration = celebratory ? 2600 : 1700;
+    const pieces = Array.from({ length: count }, (_, idx) => {
+      // Completion burst rains from the top corners + center; trial
+      // bursts pop from the voice bloom.
+      const left = celebratory && idx % 3 === 0;
+      const right = celebratory && idx % 3 === 1;
+      return {
+        x: left
+          ? rect.width * 0.1 + Math.random() * 24
+          : right
+            ? rect.width * 0.9 - Math.random() * 24
+            : rect.width * 0.5 + (Math.random() - 0.5) * 36,
+        y: celebratory ? -10 + Math.random() * 60 : 88,
+        vx: (Math.random() - 0.5) * (celebratory ? 6 : 10),
+        vy: (celebratory ? 1 : -5) + Math.random() * (celebratory ? 3 : 8) * (celebratory ? 1 : -1),
+        w: 4 + Math.random() * 5,
+        h: 6 + Math.random() * 7,
+        rot: Math.random() * Math.PI,
+        vr: (Math.random() - 0.5) * 0.28,
+        sway: 0.6 + Math.random() * 1.8,
+        phase: Math.random() * Math.PI * 2,
+        circle: Math.random() < 0.3,
+        color: colors[Math.floor(Math.random() * colors.length)]!,
+      };
+    });
+    const g = celebratory ? 0.11 : 0.17;
     let raf = 0;
     const t0 = performance.now();
     const tick = (now: number) => {
@@ -186,18 +268,25 @@ function ConfettiBurst({ play }: { play: number }) {
       ctx.clearRect(0, 0, rect.width, rect.height);
       for (const p of pieces) {
         p.vy += g;
-        p.x += p.vx;
+        p.x += p.vx + Math.sin(t / 200 + p.phase) * p.sway * 0.35;
         p.y += p.vy;
         p.rot += p.vr;
         ctx.save();
         ctx.translate(p.x, p.y);
         ctx.rotate(p.rot);
-        ctx.globalAlpha = Math.max(0, 1 - t / 1700);
+        ctx.globalAlpha = Math.max(0, 1 - t / duration);
         ctx.fillStyle = p.color;
-        ctx.fillRect(-p.w / 2, -p.h / 2, p.w, p.h);
+        if (p.circle) {
+          ctx.beginPath();
+          ctx.arc(0, 0, p.w / 2, 0, Math.PI * 2);
+          ctx.fill();
+        } else {
+          ctx.fillRect(-p.w / 2, -p.h / 2, p.w, p.h);
+        }
         ctx.restore();
       }
-      if (t < 1700) raf = requestAnimationFrame(tick);
+      if (t < duration) raf = requestAnimationFrame(tick);
+      else ctx.clearRect(0, 0, rect.width, rect.height);
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
@@ -265,14 +354,32 @@ export default function Setup() {
   const [progress, setProgress] = useState<ModelProgress | null>(null);
   const [trial, setTrial] = useState<Trial>({ step: "idle" });
   const [burst, setBurst] = useState(0);
+  const [burstBig, setBurstBig] = useState(false);
+  const [tipIdx, setTipIdx] = useState(0);
+  const celebrated = useRef(false);
   const running = useRef(false);
   const holding = useRef(false);
   const phaseRef = useRef(phase);
   phaseRef.current = phase;
 
+  // TextSnap-style polish trial (local LLM rewrite of a sample sentence).
+  const [polishHotkey, setPolishHotkey] = useState("Cmd+Shift+K");
+  const [polishEnabled, setPolishEnabled] = useState(true);
+  const [polishPromptName, setPolishPromptName] = useState("Improve Writing");
+  const [polishResult, setPolishResult] = useState<string | null>(null);
+  const [polishBusy, setPolishBusy] = useState(false);
+  const [polishError, setPolishError] = useState<string | null>(null);
+  const polishHotkeyRef = useRef(polishHotkey);
+  polishHotkeyRef.current = polishHotkey;
+  const polishBusyRef = useRef(polishBusy);
+  polishBusyRef.current = polishBusy;
+
   const run = async () => {
     if (running.current) return;
     running.current = true;
+    celebrated.current = false;
+    setBurst(0);
+    setBurstBig(false);
     setPhase("working");
     setStage("starting");
     setError(null);
@@ -299,6 +406,13 @@ export default function Setup() {
         if (!stop) {
           if (cfg.hotkey) setHotkey(cfg.hotkey);
           setUseLlm(cfg.use_llm_refinement !== false);
+          if (cfg.polish_hotkey) setPolishHotkey(cfg.polish_hotkey);
+          setPolishEnabled(cfg.polish_enabled !== false);
+          const active = cfg.polish_prompts?.find(
+            (p) => p.id === cfg.active_polish_prompt_id
+          );
+          if (active) setPolishPromptName(active.name);
+          else if (cfg.polish_prompts?.[0]) setPolishPromptName(cfg.polish_prompts[0].name);
         }
       } catch {
         /* keep defaults */
@@ -308,7 +422,15 @@ export default function Setup() {
         await listen<SetupStatus>("setup-status", (e) => {
           setStatus(e.payload.message);
           setStage(e.payload.stage);
-          if (e.payload.stage === "ready") setPhase("ready");
+          if (e.payload.stage === "ready") {
+            setPhase("ready");
+            // Onboarding completed — celebrate with the big confetti rain.
+            if (!celebrated.current) {
+              celebrated.current = true;
+              setBurstBig(true);
+              setBurst((n) => n + 1);
+            }
+          }
           if (e.payload.stage === "error") {
             setPhase("error");
             setError(e.payload.message);
@@ -344,9 +466,37 @@ export default function Setup() {
           const text = (e.payload || "").trim();
           if (text) {
             setTrial({ step: "success", text });
+            setBurstBig(false);
             setBurst((n) => n + 1);
           } else {
             setTrial({ step: "miss" });
+          }
+        })
+      );
+      un.push(
+        await listen<string>("polish-result", (e) => {
+          if (phaseRef.current !== "ready") return;
+          const text = (e.payload || "").trim();
+          if (text) {
+            setPolishResult(text);
+            setPolishError(null);
+            setBurstBig(false);
+            setBurst((n) => n + 1);
+          }
+          setPolishBusy(false);
+        })
+      );
+      un.push(
+        await listen<StatusEvent>("status", (e) => {
+          if (phaseRef.current !== "ready") return;
+          if (e.payload.kind === "polishing" || e.payload.kind === "injecting") {
+            // Global polish shortcut fired while setup is open — reflect it
+            // in the trial card (the polished text arrives via polish-result).
+            setPolishBusy(true);
+          }
+          if (e.payload.kind === "error" && polishBusyRef.current) {
+            setPolishBusy(false);
+            setPolishError(e.payload.message || "Polish failed.");
           }
         })
       );
@@ -407,6 +557,55 @@ export default function Setup() {
     }
   };
 
+  const runPolishSample = async (text: string) => {
+    const trimmed = text.trim();
+    if (!trimmed || polishBusyRef.current) return;
+    setPolishBusy(true);
+    setPolishError(null);
+    try {
+      const out = await invoke<string>("polish_text", { text: trimmed, promptId: null });
+      const clean = (out || "").trim();
+      if (!clean) throw new Error("The model returned empty text.");
+      setPolishResult(clean);
+      setBurstBig(false);
+      setBurst((n) => n + 1);
+    } catch (e) {
+      setPolishError(String(e));
+    } finally {
+      setPolishBusy(false);
+    }
+  };
+
+  // Rotate a fun tip while models download so the wait feels alive.
+  useEffect(() => {
+    if (phase !== "working") return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const id = window.setInterval(
+      () => setTipIdx((i) => (i + 1) % SETUP_TIPS.length),
+      4200
+    );
+    return () => window.clearInterval(id);
+  }, [phase]);
+
+  useEffect(() => {
+    if (phase !== "ready" || !polishEnabled) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (!matchesShortcut(e, polishHotkeyRef.current)) return;
+      const sel = window.getSelection()?.toString().trim();
+      if (!sel || polishBusyRef.current) return;
+      // Only hijack the shortcut when the selection is inside our trial
+      // card — otherwise let the global shortcut handle it (another app).
+      const anchor = window.getSelection()?.anchorNode as Node | null;
+      const card = document.getElementById("setup-polish-sample");
+      if (anchor && card && !card.contains(anchor)) return;
+      e.preventDefault();
+      void runPolishSample(sel);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase, polishEnabled]);
+
   const trialBusy =
     trial.step === "checking" ||
     trial.step === "listening" ||
@@ -460,9 +659,9 @@ export default function Setup() {
                         body: trial.message,
                       }
                     : {
-                        kicker: "You're ready",
-                        title: `Hold ${hotkey} and speak`,
-                        body: "Hold the key on your keyboard — or press the one above — then speak. We'll show what we heard.",
+                        kicker: "Setup complete 🎉",
+                        title: "You're ready to whisper",
+                        body: `Take it for a spin — hold ${hotkey} on your keyboard, or press the key above, then speak. We'll show what we heard.`,
                       }
       : phase === "error"
         ? {
@@ -472,12 +671,25 @@ export default function Setup() {
           }
         : COPY[stage === "error" || stage === "ready" ? "starting" : stage];
 
+  const justCompleted = phase === "ready" && trial.step === "idle";
+  const celebrating = trial.step === "success" || justCompleted;
+  const stageMeta =
+    stage === "ready" || stage === "error" ? null : STAGE_META[stage];
+
   return (
     <div
-      className={`setup setup-${phase}${trial.step === "success" ? " setup-celebrating" : ""}`}
+      className={`setup setup-${phase}${celebrating ? " setup-celebrating" : ""}`}
     >
       <div className="setup-card">
-        {burst > 0 && <ConfettiBurst play={burst} />}
+        {burst > 0 && <ConfettiBurst play={burst} big={burstBig} />}
+        {justCompleted && (
+          <div className="setup-toast" role="status">
+            <span className="setup-toast-check" aria-hidden="true">
+              ✓
+            </span>
+            Setup complete — models are on this Mac
+          </div>
+        )}
         <VoiceBloom
           phase={phase}
           hotkey={hotkey}
@@ -488,18 +700,23 @@ export default function Setup() {
         {(phase === "working" || trial.step === "listening") && <Waveform />}
         {phase === "ready" && !trialBusy && (
           <p className="setup-hold" aria-hidden="true">
-            hold to talk
+            {justCompleted ? "🎉 hold to try it live" : "hold to talk"}
           </p>
         )}
 
         {(phase === "working" || phase === "error") && (
           <p className="setup-once">First install only</p>
         )}
-        <p className="setup-kicker">{copy.kicker}</p>
-        <h1 className={trial.step === "success" ? "setup-result" : undefined}>
-          {copy.title}
-        </h1>
-        <p className="setup-copy">{copy.body}</p>
+        <div
+          className="setup-enter"
+          key={`${phase}-${stage}-${trial.step}-${polishResult ? "polished" : "raw"}`}
+        >
+          <p className="setup-kicker">{copy.kicker}</p>
+          <h1 className={trial.step === "success" ? "setup-result" : undefined}>
+            {copy.title}
+          </h1>
+          <p className="setup-copy">{copy.body}</p>
+        </div>
 
         {phase === "working" && (
           <>
@@ -508,7 +725,9 @@ export default function Setup() {
                 const st = stepState(s.id, stage, useLlm);
                 return (
                   <li key={s.id} className={`setup-step ${st}`}>
-                    <span className="setup-dot" />
+                    <span className="setup-dot" aria-hidden="true">
+                      {st === "done" ? "✓" : null}
+                    </span>
                     <span className="setup-step-label">{s.label}</span>
                   </li>
                 );
@@ -517,6 +736,10 @@ export default function Setup() {
 
             <div
               className={`setup-bar ${pct === null ? "indeterminate" : ""}`}
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={pct ?? undefined}
             >
               <div
                 className="setup-bar-fill"
@@ -524,22 +747,97 @@ export default function Setup() {
               />
             </div>
 
-            <p className="setup-status">{status}</p>
+            <div className="setup-status-row">
+              <p className="setup-status">
+                {stageMeta ? `${stageMeta.emoji} ` : ""}
+                {status}
+              </p>
+              {pct !== null && <span className="setup-pct">{pct}%</span>}
+            </div>
             {progress && progress.total > 0 && (
               <p className="setup-bytes">
                 {progress.filename ? `${progress.filename} · ` : ""}
                 {formatBytes(progress.downloaded)} of{" "}
                 {formatBytes(progress.total)}
-                {pct !== null ? ` · ${pct}%` : ""}
               </p>
             )}
+            <p className="setup-tip" key={tipIdx} aria-live="off">
+              💡 {SETUP_TIPS[tipIdx]}
+            </p>
           </>
         )}
 
+        {justCompleted && (
+          <ol className="setup-next">
+            <li className={trialBusy ? "is-active" : ""}>
+              <span aria-hidden="true">🎙️</span> Hold {hotkey}, say something
+            </li>
+            <li>
+              <span aria-hidden="true">✨</span> Try the polish sample below
+            </li>
+            <li>
+              <span aria-hidden="true">🚀</span> Then dictate anywhere
+            </li>
+          </ol>
+        )}
+
         {phase === "ready" && (
-          <button className="btn setup-done" onClick={dismiss} disabled={trialBusy}>
-            Start dictating
+          <button
+            className={`btn setup-done${!trialBusy ? " is-pulsing" : ""}`}
+            onClick={dismiss}
+            disabled={trialBusy}
+          >
+            {trial.step === "success"
+              ? "Looking good — start dictating →"
+              : justCompleted
+                ? "Start dictating →"
+                : "Start dictating"}
           </button>
+        )}
+
+        {phase === "ready" && polishEnabled && (
+          <div className="setup-polish">
+            <p className="setup-polish-kicker">Bonus · text polish</p>
+            <p className="setup-polish-title">
+              Highlight text anywhere, press{" "}
+              <span className="kbd">{polishHotkey}</span> — the local AI rewrites
+              it in place ({polishPromptName}).
+            </p>
+            <p
+              id="setup-polish-sample"
+              className={`setup-polish-sample${polishBusy ? " is-working" : ""}${polishResult ? " is-done" : ""}`}
+            >
+              {polishResult ?? POLISH_SAMPLE}
+            </p>
+            <div className="setup-polish-actions">
+              <button
+                className="btn secondary setup-polish-btn"
+                disabled={polishBusy}
+                onClick={() => void runPolishSample(polishResult ?? POLISH_SAMPLE)}
+              >
+                {polishBusy ? "Polishing…" : polishResult ? "Polish again" : "Try it on the sample"}
+              </button>
+              {polishResult && (
+                <button
+                  className="btn secondary setup-polish-btn"
+                  disabled={polishBusy}
+                  onClick={() => {
+                    setPolishResult(null);
+                    setPolishError(null);
+                  }}
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+            <p className="setup-polish-hint">
+              Tip: highlight the sentence above, then press{" "}
+              <span className="kbd">{polishHotkey}</span>. Same flow works in
+              Mail, Slack, anywhere. Change the shortcut or rewrite style in
+              Settings.
+            </p>
+            {polishError && <p className="setup-polish-error">{polishError}</p>}
+          </div>
         )}
 
         {phase === "ready" && trial.step === "needs-access" && (

@@ -1,0 +1,49 @@
+[package]
+name = "openwhisper-mobile"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "openwhisper_mobile"
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[dependencies]
+uniffi = { version = "0.32", features = ["cli"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+thiserror = "2"
+hound = "3.5"
+anyhow = "1"
+
+# Engines are optional so the core compiles (and unit-tests) on any host
+# without a C/C++ toolchain. The mobile build scripts enable both:
+#   cargo build --features mobile-default --target <target>
+whisper-rs = { version = "0.16", optional = true, default-features = false }
+llama-cpp-2 = { version = "=0.1.146", optional = true, default-features = false }
+# Pinned so the [patch] below (the desktop-vendored 0.1.146 sys crate)
+# actually replaces the registry version the safe wrapper resolves to.
+llama-cpp-sys-2 = { version = "=0.1.146", optional = true }
+
+[features]
+default = []
+whisper = ["dep:whisper-rs"]
+llama = ["dep:llama-cpp-2", "dep:llama-cpp-sys-2"]
+mobile-default = ["whisper", "llama"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# llama-cpp-2 0.1.146 does not compile against the published
+# llama-cpp-sys-2 (upstream API drift in the sampler penalties binding).
+# The desktop app solves this by vendoring a compatible sys crate — point
+# at the same copy.
+[patch.crates-io]
+llama-cpp-sys-2 = { path = "../../src-tauri/vendor/llama-cpp-sys-2" }
+# whisper-rs-sys 0.15.0 gates the ggml-blas link on the *host* OS, which
+# breaks cross-compiling for Android/iOS from a Mac. Vendored copy gates on
+# CARGO_CFG_TARGET_OS instead (mobile/core/vendor/whisper-rs-sys).
+whisper-rs-sys = { path = "vendor/whisper-rs-sys" }

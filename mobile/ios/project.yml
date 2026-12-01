@@ -1,0 +1,80 @@
+name: OpenWhisper
+options:
+  bundleIdPrefix: dev.openwhisper
+  createIntermediateGroups: true
+  deploymentTarget:
+    iOS: "16.0"
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    # UniFFI FFI module comes from OpenWhisperCore.xcframework's Headers
+    # (module.modulemap), added to the search path automatically by Xcode.
+    # The Rust core ships an arm64 simulator slice only (no Rosetta sim).
+    # Rust static libs contain C++ (llama.cpp wrappers) and GGML uses vDSP.
+    OTHER_LDFLAGS: "-lc++ -framework Accelerate"
+    ARCHS[sdk=iphonesimulator*]: arm64
+    # Update these for your team before building on device:
+    DEVELOPMENT_TEAM: ""
+    CODE_SIGN_STYLE: Automatic
+
+targets:
+  OpenWhisper:
+    type: application
+    platform: iOS
+    sources:
+      - path: OpenWhisper/App
+      - path: OpenWhisper/Shared
+      - path: OpenWhisper/Generated
+        createIntermediateGroups: true
+    dependencies:
+      - target: OpenWhisperKeyboard
+        embed: true
+        codeSign: true
+      - framework: OpenWhisper/Frameworks/OpenWhisperCore.xcframework
+        embed: false
+        codeSign: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.openwhisper.mobile
+        CODE_SIGN_ENTITLEMENTS: OpenWhisper/App/OpenWhisper.entitlements
+    info:
+      path: OpenWhisper/App/Info.plist
+      properties:
+        CFBundleDisplayName: OpenWhisper
+        UILaunchScreen: {}
+        NSMicrophoneUsageDescription: >
+          OpenWhisper records audio only while you are dictating. Audio is
+          transcribed on-device and never leaves your phone.
+
+  OpenWhisperKeyboard:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: OpenWhisper/Keyboard
+      - path: OpenWhisper/Shared
+      - path: OpenWhisper/Generated
+        createIntermediateGroups: true
+    dependencies:
+      - framework: OpenWhisper/Frameworks/OpenWhisperCore.xcframework
+        embed: false
+        codeSign: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.openwhisper.mobile.keyboard
+        CODE_SIGN_ENTITLEMENTS: OpenWhisper/Keyboard/OpenWhisperKeyboard.entitlements
+    info:
+      path: OpenWhisper/Keyboard/Info.plist
+      properties:
+        CFBundleDisplayName: OpenWhisper
+        NSMicrophoneUsageDescription: >
+          OpenWhisper records audio only while you are dictating. Audio is
+          transcribed on-device and never leaves your phone.
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.keyboard-service
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).KeyboardViewController
+          NSExtensionAttributes:
+            RequestsOpenAccess: true
+            IsASCIICapable: false
+            PrefersRightToLeft: false
+            PrimaryLanguage: en-US

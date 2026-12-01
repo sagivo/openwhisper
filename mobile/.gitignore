@@ -1,0 +1,23 @@
+# Rust
+core/target/
+
+# Generated bindings + native libs (created by build scripts)
+android/app/src/main/kotlin/uniffi/
+android/app/src/main/jniLibs/*
+!android/app/src/main/jniLibs/.gitkeep
+ios/OpenWhisper/Generated/
+ios/OpenWhisper/Frameworks/
+ios/OpenWhisper.xcodeproj/
+ios/OpenWhisper.xcworkspace/
+
+# Gradle / Android
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+
+# Xcode
+ios/DerivedData/
+ios/*.xcuserstate
+.DS_Store
